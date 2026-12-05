@@ -1,0 +1,100 @@
+name: Package portable apps
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified portable archives as a release
+        type: boolean
+        default: false
+  push:
+    tags: ["app-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.19.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/prepare-build.mjs
+      - run: pnpm version:check
+      - name: Package Windows portable app
+        id: package
+        shell: pwsh
+        run: |
+          pnpm portable:build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Get-Content -LiteralPath version.json -Raw -Encoding utf8 | ConvertFrom-Json).version
+          "archive=artifacts/MoveMgr-windows-portable-v$version.zip" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoveMgr-windows-portable
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+
+  macos-portable:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.19.0 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: pnpm }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: pnpm install --frozen-lockfile
+      - run: node scripts/prepare-build.mjs
+      - run: pnpm version:check
+      - run: node scripts/build-release.mjs build
+      - name: Package macOS app with executable permissions
+        id: package
+        shell: bash
+        run: |
+          movemgr_version=$(node -p "JSON.parse(require('fs').readFileSync('version.json', 'utf8')).version")
+          archive="artifacts/MoveMgr-macos-portable-v${movemgr_version}.zip"
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent src-tauri/target/universal-apple-darwin/release/bundle/macos/MoveMgr.app "$archive"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoveMgr-macos-portable
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: [windows-portable, macos-portable]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: MoveMgr-*-portable
+          path: release-assets
+          merge-multiple: true
+      - name: Publish verified archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version=$(node -p "JSON.parse(require('fs').readFileSync('version.json', 'utf8')).version")
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release create "app-v$version" \
+            "release-assets/MoveMgr-windows-portable-v$version.zip" \
+            "release-assets/MoveMgr-macos-portable-v$version.zip" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "MoveMgr $version" \
+            --notes "Portable packages for Windows and macOS. Keep your existing MoveMgrData folder when updating."
